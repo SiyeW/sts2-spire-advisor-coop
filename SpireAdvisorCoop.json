@@ -1,0 +1,12 @@
+{
+  "id": "SpireAdvisorCoop",
+  "name": "SpireAdvisorCoop",
+  "version": "0.4.0",
+  "author": "SiyeW",
+  "description": "Multiplayer recommendations for SpireAdvisor / 为 SpireAdvisor 添加多人联机建议。",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "min_game_version": "0.111.1",
+  "dependencies": []
+}
