@@ -510,15 +510,13 @@ internal static partial class Bridge
                     }
                 }
             }
-            var label = shown ? Localize("包含队友", "Include teammates")
-                : want ? Localize("只看自己 · 切换中", "Self only · Switching")
+            var label = want ? Localize("包含队友", "Include teammates")
                 : failed ? Localize("只看自己 · 切换失败", "Self only · Switch failed")
                 : Localize("只看自己", "Self only");
             if (compact!.Text != label || expanded!.Text.Length == 0)
             {
                 compact.Text = label;
-                expanded!.Text = shown ? Localize("包含队友   ·   切回只看自己", "Include teammates · Switch to self only")
-                    : want ? Localize("只看自己   ·   正在切换至包含队友，点击取消", "Self only · Switching to include teammates · Cancel")
+                expanded!.Text = want ? Localize("包含队友   ·   切回只看自己", "Include teammates · Switch to self only")
                     : failed ? Localize("只看自己   ·   切换至包含队友失败，点击重试", "Self only · Could not include teammates · Retry")
                     : Localize("只看自己   ·   切换至包含队友", "Self only · Switch to include teammates");
                 Size.Invoke(h, null);

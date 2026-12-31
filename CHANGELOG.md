@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.4
+
+<div lang="zh-CN">
+
+### 中文
+
+1. 修复了开启［包含队友］后，推荐模式按钮的文字反复闪烁的问题。
+2. 修复了开启［包含队友］后，自动爬塔可能卡在确认选牌或结束回合的问题。
+3. 修复了自动爬塔放弃剩余奖励后可能停在地图上的问题。
+
+</div>
+
+<div lang="en-US">
+
+### English
+
+1. Fixed the mode button flickering with Include teammates enabled.
+2. Fixed auto-play getting stuck when confirming card selections or ending a turn with Include teammates enabled.
+3. Fixed auto-play stalling on the map after skipping remaining rewards.
+
+</div>
+
 ## 0.4.3
 
 <div lang="zh-CN">

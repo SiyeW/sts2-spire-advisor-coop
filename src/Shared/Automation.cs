@@ -5,6 +5,8 @@ using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
+using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Advisor;
 using SpireAdvisor.Decisions;
@@ -31,6 +33,7 @@ internal static partial class Bridge
     static void InstallAutomation()
     {
         H.Patch(AccessTools.Method(typeof(AutoPlay),"Tick"),prefix:Hook(nameof(LocalTick)),transpiler:Hook(nameof(DisplayedActions)));
+        H.Patch(AccessTools.Method(typeof(Assist),"Reward"),postfix:Hook(nameof(AfterReward)));
         Before(typeof(Assist), "Apply", nameof(LocalApply));
         H.Patch(AccessTools.Method(typeof(AdvisorLoop),"AssistTop"),prefix:Hook(nameof(LocalAssist)),transpiler:Hook(nameof(DisplayedActions)));
         H.Patch(StepNow, postfix:Hook(nameof(Scanned)));
@@ -51,7 +54,21 @@ internal static partial class Bridge
         }
     }
 
-    static Decision? Displayed(Decision? d) => shown && d!=null ? TeamDecision(d) : d;
+    static Decision? Displayed(Decision? d) => shown && d!=null && ReferenceEquals(d,SpireAdvisor.Entry.Loop?.AskDecision) ? TeamDecision(d) : d;
+
+    static NRewardsScreen? proceededRewards;
+
+    static void AfterReward(LegalAction __0, bool __result)
+    {
+        if (__result && __0.Verb == Verb.Proceed && Multi && OwnScreen() &&
+            NMapScreen.Instance is { IsOpen:true, IsTravelEnabled:true } &&
+            NOverlayStack.Instance?.Peek() is NRewardsScreen screen)
+            proceededRewards = screen;
+    }
+
+    static bool ManualMapPreview(ScanResult scan) => scan.MapPeek &&
+        (scan.Decision?.Kind != DecisionKind.Map || proceededRewards == null ||
+         NOverlayStack.Instance?.Peek() != proceededRewards);
 
     static bool OwnScreen()
     {
@@ -65,14 +82,22 @@ internal static partial class Bridge
 
     static void Scanned(AdvisorLoop __instance)
     {
+        if (proceededRewards != null && (NMapScreen.Instance is not { IsOpen:true, IsTravelEnabled:true, IsTraveling:false } ||
+            NOverlayStack.Instance?.Peek() != proceededRewards || scannedRoom != Run?.CurrentRoom || !OwnScreen()))
+            proceededRewards = null;
         localScan=Multi && OwnScreen() && __instance.LastScan?.State is ScanState.Ask or ScanState.Auto;
         scannedRoom=localScan ? Run?.CurrentRoom : null;
     }
 
-    static bool LocalAssist() => !suspended && (!Multi || (OwnScreen() && localScan && (!want || shown)));
+    static bool ReadyForAction(AdvisorLoop loop) =>
+        loop.LastScan?.State == ScanState.Auto ||
+        (want == shown && (!want || serial == Read<long>(loop, "_serial")));
+
+    static bool LocalAssist() => !suspended && (!Multi || (OwnScreen() && localScan && SpireAdvisor.Entry.Loop is {} loop && ReadyForAction(loop)));
 
     static void ClearAutomation()
     {
+        proceededRewards=null;
         endedPlayer=null;
         endedAt=null;
         resumeOnce=null;
@@ -108,7 +133,7 @@ internal static partial class Bridge
             __instance.ResetPending();
             return false;
         }
-        if (!localScan || scannedRoom!=run.CurrentRoom || (want && !shown) || __0.LastScan?.MapPeek==true)
+        if (!localScan || scannedRoom!=run.CurrentRoom || !ReadyForAction(__0) || __0.LastScan is {} latest && ManualMapPreview(latest))
         {
             if (__instance.Enabled) __instance.ResetPending();
             return false;
@@ -155,14 +180,14 @@ internal static partial class Bridge
         if (!LocalAssist() || Assist.Running || SpireAdvisor.Entry.Loop is not {} loop ||
             Run is not {} run || Local(run).FirstOrDefault() is not {} me ||
             run.CurrentRoom!=scannedRoom || run.IsGameOver || RunManager.Instance.HasRunEnded ||
-            loop.LastScan is not {} scan || Displayed(scan.Decision)!=__0 || scan.MapPeek ||
+            loop.LastScan is not {} scan || Displayed(scan.Decision)!=__0 || ManualMapPreview(scan) ||
             (uint)__1>=(uint)__0.Actions.Count)return false;
 
         var a=__0.Actions[__1];
         var kind=__0.Kind;
         var hash=loop.DecisionHash;
         var gen=loop.ScanGeneration;
-        bool team=shown;
+        bool team=shown && scan.State==ScanState.Ask;
         var priorTeam=teamHash;
         var clock=Read<System.Diagnostics.Stopwatch>(loop,"_clock");
         StepNow.Invoke(loop,new object[]{clock.Elapsed.TotalMilliseconds});
@@ -175,7 +200,7 @@ internal static partial class Bridge
         }
         if (gen==loop.ScanGeneration || !localScan || loop.DecisionHash!=hash ||
             Displayed(loop.LastScan?.Decision)!=__0 || __0.Kind!=kind || (uint)__1>=(uint)__0.Actions.Count ||
-            Match(a,0)!=Match(__0.Actions[__1],0) || loop.LastScan?.MapPeek!=false)return false;
+            Match(a,0)!=Match(__0.Actions[__1],0) || loop.LastScan is not {} fresh || ManualMapPreview(fresh))return false;
         if (loop.LastScan.State==ScanState.Auto ? loop.LastScan.AutoIndex!=__1 :
             Displayed(loop.AskDecision)!=__0 || TopAction(loop)!=__1)return false;
         if (a.Verb==Verb.Travel)
