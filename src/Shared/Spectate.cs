@@ -7,6 +7,10 @@ using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Events.Custom;
+using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Rooms;
@@ -51,6 +55,8 @@ internal static partial class Bridge
                 if (rugs != null)
                 {
                     Before(mirror,"OpenShop",nameof(PeerShop));
+                    Before(mirror,"OpenRug",nameof(OpenFakeShop));
+                    H.Patch(AccessTools.Method(mirror,"HideOurs"),postfix:Hook(nameof(HideFakeShop)));
                     H.Patch(AccessTools.Method(mirror,"FillShop"),transpiler:Hook(nameof(KeepBlitzSlots)));
                 }
                 Before(mirror,"HasLocalChoice",nameof(SharedMapChoice));
@@ -133,10 +139,52 @@ internal static partial class Bridge
         return false;
     }
 
+    static FakeMerchant? PeerMerchant(Player player)
+    {
+        var rm=RunManager.Instance;
+        if (Run?.CurrentRoom is not EventRoom || rm.IsChangingRooms ||
+            NRun.Instance?.EventRoom?.CustomEventNode is not NFakeMerchant ||
+            MegaCrit.Sts2.Core.Combat.CombatManager.Instance.IsInProgress) return null;
+        return rm.EventSynchronizer.GetEventForPlayer(player) is FakeMerchant { StartedFight:false, Inventory:not null } fm ? fm : null;
+    }
+
+    static bool OpenFakeShop(Control __instance)
+    {
+        if (Read<Player?>(__instance,"_player") is not {} player ||
+            PeerMerchant(player) is not {} fm || !ReferenceEquals(fm.Inventory,Read<object>(__instance,"_source")) ||
+            NRun.Instance?.EventRoom?.CustomEventNode is not NFakeMerchant room) return true;
+        var rug=PreloadManager.Cache.GetScene(room.Inventory.SceneFilePath).Instantiate<NMerchantInventory>();
+        rug.Name="MirrorMerchantInventory";
+        __instance.AddChild(rug);
+        NGame.Instance?.SetScreenShakeTarget(room);
+        Write(__instance,"_screen",rug);
+        Write(__instance,"_rug",rug);
+        rug.Initialize(fm.Inventory,FakeMerchant.Dialogue);
+        Write(__instance,"_shopEntries",fm.Inventory.AllEntries.ToList());
+        var slots=rug.GetNode<Control>("%SlotsContainer");
+        slots.Position=new Vector2(slots.Position.X,80f);
+        rug.GetNode<ColorRect>("Backstop").Modulate=new Color(1,1,1,.8f);
+        rug.MouseFilter=Control.MouseFilterEnum.Stop;
+        return false;
+    }
+
+    static void HideFakeShop(Control __instance,bool __0)
+    {
+        if(!__0 || Read<bool>(__instance,"_windowed") ||
+           NRun.Instance?.EventRoom?.CustomEventNode is not NFakeMerchant room ||
+           room.Inventory is not {} local || !GodotObject.IsInstanceValid(local))return;
+        var hidden=Read<Dictionary<CanvasItem,Color>>(__instance,"_hidden");
+        if(hidden.TryAdd(local,local.Modulate))local.Modulate=Colors.Transparent;
+    }
+
     static bool PeerShop(Player __0,ref MerchantInventory? __result)
     {
-        if(Run is not {} run || run.CurrentRoom is not MerchantRoom ||
-            ScreenOf(__0) is not (NetScreenType.None or NetScreenType.Room)) return false;
+        if(Run is not {} run || ScreenOf(__0) is not (NetScreenType.None or NetScreenType.Room)) return false;
+        if(run.CurrentRoom is EventRoom){
+            __result=PeerMerchant(__0)?.Inventory;
+            return false;
+        }
+        if(run.CurrentRoom is not MerchantRoom)return false;
         if(rugs?.GetValue(null) is not IDictionary reports) return true;
         if(reports[__0.NetId] is {} report && report.GetType().GetProperty("Open")?.GetValue(report) is not true)
             return false;

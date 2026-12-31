@@ -81,6 +81,7 @@ internal static partial class Bridge
                     if (PatchProcessor.GetOriginalInstructions(m).Any(i => i.Calls(Getter))) H.Patch(m, transpiler: Hook(nameof(Seat)));
                 }
             }
+            H.Patch(AccessTools.Method(typeof(Scanner), "BuildDecision"), transpiler: Hook(nameof(EventReadiness)));
             H.Patch(AccessTools.Method(typeof(ObsEncoder), "Begin"), transpiler: Hook(nameof(Encode)));
             H.Patch(AccessTools.Method(typeof(SelectionCapture), "Top"), postfix: Hook(nameof(ChoosePrompt)));
             H.Patch(AccessTools.Method(typeof(SelectionCapture), "Post"), postfix: Hook(nameof(TrackPrompt)));
@@ -90,9 +91,7 @@ internal static partial class Bridge
             H.Patch(AccessTools.Method(typeof(CombatDecision), "Enumerate"), postfix: Hook(nameof(FilterTargets)));
             Before(typeof(AdvisorLoop), "Keys", nameof(GuardActionKeys));
             H.Patch(AccessTools.Method(typeof(SettingsPanel), "RefreshFromConfig"), postfix: Hook(nameof(QuietSettings)));
-            Before(typeof(AutoPlay), "Tick", nameof(SingleOnly));
-            Before(typeof(Assist), "Apply", nameof(SingleOnly));
-            Before(typeof(AdvisorLoop), "AssistTop", nameof(SingleOnly));
+            InstallAutomation();
             Before(typeof(RunContext), "SeatScreen", nameof(EmptyScreen));
             Before(typeof(RunContext), "SeatStatusBits", nameof(EmptyStatus));
             H.Patch(AccessTools.Method(typeof(AdvisorLoop), "OnFrame"), postfix: Hook(nameof(Frame)));
@@ -163,23 +162,12 @@ internal static partial class Bridge
     }
     static void GuardActionKeys(ref bool ____assistDown, ref bool ____autoplayDown)
     {
-        if (Multi || suspended) ____assistDown = ____autoplayDown = true;
+        if (suspended) ____assistDown = ____autoplayDown = true;
     }
     static void QuietSettings(SettingsPanel __instance)
     {
         Controls(__instance);
-        if (!Multi) return;
-        var panel = Read<PanelContainer>(__instance, "_panel");
-        foreach (var child in panel.FindChildren("*", "", true, false))
-        {
-            if (child is not Button b) continue;
-            if (b.Text.StartsWith("单步辅助 (") || b.Text.StartsWith("Assist (") || b.Text.StartsWith("自动爬塔 (") || b.Text.StartsWith("Auto-Play ("))
-            {
-                b.Disabled = true; b.Text = b.Text.Split(" (")[0] + Localize(" · 联机禁用", " · Unavailable in co-op");
-            }
-        }
     }
-    static bool SingleOnly() => !Multi && !suspended;
     static IReadOnlyList<Player> Local(RunState run)
     {
         if (encodingPlayer is {} viewer) return new[] { viewer };
@@ -223,6 +211,33 @@ internal static partial class Bridge
         if (Run is { Players.Count: > 1 } run && __result != null)
             __result = CurrentPrompt(run.Players.FirstOrDefault(p=>p.NetId==LocalContext.NetId));
     }
+    static IEnumerable<CodeInstruction> EventReadiness(IEnumerable<CodeInstruction> code)
+    {
+        var exists = AccessTools.Method(typeof(List<Task>), nameof(List<Task>.Exists));
+        foreach (var instruction in code)
+        {
+            yield return instruction;
+            if (!instruction.Calls(exists)) continue;
+            yield return new CodeInstruction(OpCodes.Ldarg_1);
+            yield return new CodeInstruction(OpCodes.Ldarg_3);
+            yield return CodeInstruction.Call(typeof(Bridge), nameof(WaitForEventOption));
+        }
+    }
+
+    static bool WaitForEventOption(bool pending, RunManager manager, Player me)
+    {
+        if (!pending || !Multi || me.NetId != LocalContext.NetId) return pending;
+        var sync = manager.EventSynchronizer;
+        if (sync.IsShared) return true;
+        var own = sync.GetEventForPlayer(me);
+        foreach (var state in Read<System.Collections.IList>(sync, "_playerEvents"))
+        {
+            if (ReferenceEquals(Read<object>(state, "eventModel"), own))
+                return Read<Task?>(state, "lastOptionTask") is { IsCompleted: false };
+        }
+        return true;
+    }
+
     static void RemoteChoice(RunManager __1, ref NotReady __result)
     {
         if (__result is not (NotReady.QueueNotEmpty or NotReady.ExecutorRunning) || (encodingPlayer?.NetId ?? LocalContext.NetId) is not ulong local ||
@@ -365,7 +380,7 @@ internal static partial class Bridge
         foreach (var btn in new[] { compact, expanded })
         {
             btn.Name = "CoopView";
-            btn.TooltipText = Localize("切换是否将队友状态纳入评估。", "Include or exclude teammates’ states in the evaluation.");
+            btn.TooltipText = Localize("切换战斗时是否将队友及其召唤物的状态一并输入模型。", "Choose whether to include teammates and their summons in the model input during combat.");
             btn.Pressed += () =>
             {
                 if (active == null) return;
@@ -495,20 +510,25 @@ internal static partial class Bridge
                     }
                 }
             }
-            var label = shown ? Localize("含队友 · 实验", "Team · Experimental")
-                : want ? Localize("自己 · 等待对照", "Self · Pending")
-                : failed ? Localize("自己 · 对照不可用", "Self · Team unavailable")
+            var label = shown ? Localize("包含队友", "Include teammates")
+                : want ? Localize("只看自己 · 切换中", "Self only · Switching")
+                : failed ? Localize("只看自己 · 切换失败", "Self only · Switch failed")
                 : Localize("只看自己", "Self only");
             if (compact!.Text != label || expanded!.Text.Length == 0)
             {
                 compact.Text = label;
-                expanded!.Text = shown ? Localize("含队友（实验）   ·   点击切回只看自己", "Team (experimental) · Switch to self only")
-                    : want ? Localize("只看自己   ·   等待实验建议，点击取消", "Self only · Team advice pending · Cancel")
-                    : failed ? Localize("只看自己   ·   实验建议不可用，点击重试", "Self only · Team advice unavailable · Retry")
-                    : Localize("只看自己   ·   点击查看含队友的建议（实验）", "Self only · Include teammates (experimental)");
+                expanded!.Text = shown ? Localize("包含队友   ·   切回只看自己", "Include teammates · Switch to self only")
+                    : want ? Localize("只看自己   ·   正在切换至包含队友，点击取消", "Self only · Switching to include teammates · Cancel")
+                    : failed ? Localize("只看自己   ·   切换至包含队友失败，点击重试", "Self only · Could not include teammates · Retry")
+                    : Localize("只看自己   ·   切换至包含队友", "Self only · Switch to include teammates");
                 Size.Invoke(h, null);
             }
         }
         catch (Exception e) { disabled = true; GD.PrintErr("[SpireAdvisorCoop] panel " + e); }
+        finally
+        {
+            if (Run is { Players.Count: > 1 } && Covered(Read<DecisionKind>(loop, "_shownKind")))
+                Read<Highlighter>(loop, "_marks").Clear();
+        }
     }
 }

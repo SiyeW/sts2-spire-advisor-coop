@@ -82,6 +82,16 @@ internal static partial class Bridge
                     }
                     return true;
                 case "Shop" when source is MerchantInventory shop:
+                    if(Read<Control?>(ui,"_rug")?.GetNodeOrNull<NBackButton>("%BackButton") is {} back && !back.IsEnabled){
+                        if(AccessTools.Field(typeof(NBackButton),"_moveTween")?.GetValue(back) is Tween move && move.IsValid())move.Kill();
+                        back.MouseFilter=Control.MouseFilterEnum.Ignore;
+                        back.Position=Read<Vector2>(back,"_showPos");
+                    }
+                    if(run.CurrentRoom is MegaCrit.Sts2.Core.Rooms.EventRoom){
+                        if(PeerMerchant(p) is not {} fm || fm.Inventory!=shop || Read<bool>(shop,"_purchaseInFlight"))return false;
+                        RoomDecisions.FakeMerchantShop(fm,new ShopContext(),d);
+                        return true;
+                    }
                     return RoomDecisions.Shop(p,run,shop,new ShopContext(),d)==null;
                 case "Event" when source is EventModel ev:
                     return !ev.IsFinished&&RoomDecisions.Event(ev,p,new EventContext(),d);
@@ -119,8 +129,11 @@ internal static partial class Bridge
             if(a.Verb==Verb.Skip&&selection?.Prompt.Kind is CardSelectKind.Hand or CardSelectKind.HandDiscard or CardSelectKind.HandUpgrade)return null;
             if(a.Verb==Verb.Skip)return Read<Control?>(ui,"_screen")?.GetNodeOrNull<Control>("SkipButton");
             if(a.Verb==Verb.Proceed&&last?.Kind==DecisionKind.Reward)return Read<Control?>(ui,"_screen")?.GetNodeOrNull<Control>("ProceedButton");
+            if(a.Verb==Verb.Proceed&&last?.Kind==DecisionKind.Shop)return Read<Control?>(ui,"_rug")?.GetNodeOrNull<NBackButton>("%BackButton");
             if(a.Verb is not (Verb.ChooseOption or Verb.CrystalClick))return null;
             var obj=a.Source.Object;
+            if(last?.Kind==DecisionKind.Event && ui is NEventOptionButton)
+                return obj!=null && voteButtons.TryGetValue(obj,out var button) ? button : null;
             return last?.Kind switch{
                 DecisionKind.Event=>Children<NEventOptionButton>(Read<Node?>(ui,"_eventLayout")).FirstOrDefault(b=>ReferenceEquals(b.Option,obj)),
                 DecisionKind.Shop=>Children<NMerchantSlot>(Read<Node?>(ui,"_rug")).FirstOrDefault(s=>s.Entry==obj)?.Hitbox,

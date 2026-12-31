@@ -1,3 +1,9 @@
+using MegaCrit.Sts2.Core.Models.Relics;
+using MegaCrit.Sts2.Core.Models.Potions;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using System.Collections;
 using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Reflection;
@@ -14,6 +20,7 @@ using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Events;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.TreasureRoomRelic;
@@ -56,8 +63,51 @@ internal static partial class Bridge
         Before(typeof(AdvisorLoop),"Step",nameof(ScanLocalMap));
 #endif
 
+        Before(typeof(MerchantPotionEntry),"OnTryPurchaseInternal",nameof(RememberShopPotion));
+        H.Patch(AccessTools.Method(typeof(RoomDecisions),"ExtendPotions"),postfix:Hook(nameof(FilterRoomDiscards)));
+        H.Patch(AccessTools.Method(typeof(MerchantInventory),"TryPurchaseEntryWithIdUnsynchronized"),
+            postfix:Hook(nameof(PeerPurchase)));
+        Before(typeof(EventSynchronizer),"SaveEventOptionToHistory",nameof(PeerOption));
         watchInstalled=true;
     }
+    static readonly ConditionalWeakTable<PotionModel,WeakReference<object>> shopPotions=new();
+    static void RememberShopPotion(MerchantPotionEntry __instance)
+    {
+        if(Run is {Players.Count:>1,CurrentRoom:{} room} && __instance.Model is {} potion)
+            shopPotions.AddOrUpdate(potion,new(room));
+    }
+    static void FilterRoomDiscards(RunState __0,Player __1,Decision __2)
+    {
+        if(__0.Players.Count<=1 || __2.Kind is not (DecisionKind.Shop or DecisionKind.Event) ||
+            __0.CurrentRoom is not {} room)return;
+        var slots=__1.PotionSlots;
+        bool shop=__2.Kind==DecisionKind.Shop;
+        bool leaving=!shop && __2.Actions.Exists(a=>a.Verb==Verb.Proceed) &&
+            !__2.Actions.Exists(a=>a.Verb==Verb.ChooseOption);
+        bool spare=__1.HasOpenPotionSlots;
+        bool refill=__1.Relics.Any(r=>r is DelicateFrond || (!spare && r is PetrifiedToad));
+        bool noGain=!refill && (leaving || (shop && spare &&
+            !__2.Actions.Exists(a=>a.Source.Object is BlitzMerchantPotionsEntry)));
+        var brews=new HashSet<int>();
+        foreach(var use in __2.Actions)
+            if(use.Verb==Verb.UsePotion && use.Source.PotionOwner==__1 &&
+                (uint)use.Source.Index<(uint)slots.Count && slots[use.Source.Index] is EntropicBrew)
+                brews.Add(use.Source.Index);
+        for(int i=__2.Actions.Count-1;i>=0;i--){
+            var a=__2.Actions[i];
+            if(a.Verb!=Verb.DiscardPotion || a.Source.PotionOwner!=__1 ||
+                (uint)a.Source.Index>=(uint)slots.Count || slots[a.Source.Index] is not {} potion)continue;
+            bool bought=shop && shopPotions.TryGetValue(potion,out var location) &&
+                location.TryGetTarget(out var origin) && ReferenceEquals(origin,room);
+            if(bought || (noGain && (brews.Count==0 || (brews.Count==1 && brews.Contains(a.Source.Index)))))
+                __2.Actions.RemoveAt(i);
+        }
+    }
+    static void PeerPurchase(MerchantInventory __instance,uint __0,Task<bool> __result)
+    {
+        if(watch!=null)watch.Purchase(__instance,__0,__result);
+    }
+    static void PeerOption(Player __0,EventOption __1)=>watch?.Option(__0,__1);
     static object? mapRoom;
     static bool ScanLocalMap(AdvisorLoop __instance)
     {
@@ -105,6 +155,10 @@ internal static partial class Bridge
         var old=watch;watch=null;
         old?.Dispose();
     }
+    static bool Covered(DecisionKind? kind) =>
+        MegaCrit.Sts2.Core.Nodes.Screens.Capstones.NCapstoneContainer.Instance is { InUse:true } ||
+        (NMapScreen.Instance is { IsOpen:true } && kind!=DecisionKind.Map);
+
     static void WatchFrame(AdvisorLoop loop)
     {
         try{
@@ -153,7 +207,8 @@ internal static partial class Bridge
             public ulong pendingHash;
             public object? room;
             public JsonObject? reply;
-            public Decision? combat;
+            public Decision? submitted;
+            public Task<bool>? purchase;
             public int previous=-1;
             public bool invalidated;
             public readonly RunContext ctx;
@@ -256,12 +311,28 @@ internal static partial class Bridge
         public void Pause(){
             Select(null);
             foreach(var seat in seats.Values){
-                seat.invalidated=true; seat.reply=null; seat.previous=-1; seat.combat=null;
+                seat.invalidated=true; seat.reply=null; seat.previous=-1; seat.submitted=null;seat.purchase=null;
             }
         }
         public void Wake(long now){
             next=0;
             fastUntil=now+250;
+        }
+        public void Purchase(MerchantInventory inventory,uint id,Task<bool> result){
+            foreach(var (owner,seat) in seats){
+                if(seat.submitted is not {Kind:DecisionKind.Shop} d || !ReferenceEquals(seat.room,run.CurrentRoom))continue;
+                int row=d.Actions.FindIndex(a=>a.Verb==Verb.ChooseOption && a.Source.Object is MerchantEntry e &&
+                    e.Player==owner && e.Id==id && inventory.AllEntries.Contains(e));
+                if(row<0)continue;
+                seat.previous=seat.purchase==null?row:-1;
+                seat.purchase=result;
+                return;
+            }
+        }
+        public void Option(Player owner,EventOption option){
+            if(!seats.TryGetValue(owner,out var seat)||seat.submitted is not {Kind:DecisionKind.Event} d)return;
+            seat.previous=d.Actions.FindIndex(a=>a.Verb==Verb.ChooseOption && ReferenceEquals(a.Source.Object,option));
+            seat.submitted=null;
         }
         void Observe(GameAction action){
 
@@ -270,9 +341,20 @@ internal static partial class Bridge
                 seat.reply=null;
                 seat.invalidated=true;
                 seat.previous=-1;
-                var decision=seat.combat;
-                seat.combat=null;
-                if(decision==null||action is not PlayCardAction play)return;
+                var decision=seat.submitted;
+                seat.submitted=null;
+                if(decision==null)return;
+                if(action is UsePotionAction use){
+                    seat.previous=decision.Actions.FindIndex(a=>a.Verb==Verb.UsePotion && a.Source.Index==use.PotionIndex &&
+                        (a.Target.IsNone || a.Target.Object==owner.Creature.CombatState?.GetCreature(use.TargetId)));
+                    return;
+                }
+                if(action is DiscardPotionGameAction discard){
+                    if(AccessTools.Field(typeof(DiscardPotionGameAction),"_potionSlotIndex")?.GetValue(discard) is IConvertible slot)
+                        seat.previous=decision.Actions.FindIndex(a=>a.Verb==Verb.DiscardPotion && a.Source.Index==slot.ToInt32(null));
+                    return;
+                }
+                if(action is not PlayCardAction play)return;
                 try{
                     var card=play.NetCombatCard.ToCardModel();
                     seat.previous=decision.Actions.FindIndex(a=>a.Verb==Verb.PlayCard&&a.Source.Object==card&&
@@ -308,7 +390,32 @@ internal static partial class Bridge
             if(last?.Kind==DecisionKind.Combat && !a.Target.IsNone && NCombatRoom.Instance?.GetCreatureNode(a.Target.Creature)?.Hitbox is {} target)
                 dest.Add(new UiTarget{Node=target,Role=1});
         }
+        readonly Dictionary<object,NEventOptionButton> voteButtons=new(ReferenceEqualityComparer.Instance);
+        bool SharedEvent(Player p,Decision d,out Control? ui){
+            ui=null;
+            var rm=RunManager.Instance;
+            if(rm.IsChangingRooms || NRun.Instance?.EventRoom?.Layout is not {} layout ||
+               !layout.IsVisibleInTree() || !rm.EventSynchronizer.IsShared)return false;
+            var me=run.Players.FirstOrDefault(x=>x.NetId==LocalContext.NetId);
+            if(me==null)return false;
+            var localEvent=rm.EventSynchronizer.GetEventForPlayer(me);
+            var peerEvent=rm.EventSynchronizer.GetEventForPlayer(p);
+            var localOptions=localEvent.CurrentOptions;
+            var peerOptions=peerEvent.CurrentOptions;
+            if(localEvent.IsFinished || peerEvent.IsFinished || localEvent.Id!=peerEvent.Id ||
+               localOptions.Count==0 || localOptions.Count!=peerOptions.Count)return false;
+            var buttons=Children<NEventOptionButton>(layout).ToList();
+            for(int i=0;i<peerOptions.Count;i++){
+                if(localOptions[i].TextKey!=peerOptions[i].TextKey)return false;
+                var button=buttons.FirstOrDefault(b=>ReferenceEquals(b.Option,localOptions[i]));
+                if(button==null)return false;
+                voteButtons[peerOptions[i]]=button;
+                ui??=button;
+            }
+            return RoomDecisions.Event(peerEvent,p,new EventContext(),d);
+        }
         Decision? Build(Player p, out Control? ui){
+            voteButtons.Clear();
             ui=null;
             var d=new Decision();
             selection=null;
@@ -319,7 +426,8 @@ internal static partial class Bridge
                 if(NMapScreen.Instance is not { IsOpen:true, IsTravelEnabled:true, IsTraveling:false } map ||
                    RunManager.Instance.IsChangingRooms || !RoomDecisions.Map(run,new MapContext(),d))return null;
                 ui=map;
-            }else if(screen==NetScreenType.SharedRelicPicking){
+            }else if(screen==NetScreenType.SharedRelicPicking ||
+                     (run.CurrentRoom is TreasureRoom && screen is NetScreenType.Room or NetScreenType.None)){
                 if(run.CurrentRoom is not TreasureRoom room || RunManager.Instance.IsChangingRooms ||
                    NRun.Instance?.TreasureRoom is not {} chest || !chest.IsVisibleInTree() ||
                    !Read<bool>(chest,"_isRelicCollectionOpen") ||
@@ -337,6 +445,9 @@ internal static partial class Bridge
                !Equals(Read<object>(mirror,"_mode")?.ToString(),"None")){
                 if(Read<Player?>(mirror,"_player")!=p||!BuildMenu(p,mirror,d,prompt))return null;
                 ui=mirror;
+            }else if(run.CurrentRoom is EventRoom && !CombatManager.Instance.IsInProgress &&
+                     screen is NetScreenType.Room or NetScreenType.None){
+                if(prompt!=null||!SharedEvent(p,d,out ui))return null;
             }else{
                 if(hand?.GetValue(null) is not Control h||!GodotObject.IsInstanceValid(h)||!h.IsVisibleInTree()||
                    Read<Player?>(h,"_player")!=p||!CombatManager.Instance.IsInProgress)return null;
@@ -362,6 +473,10 @@ internal static partial class Bridge
             marks.Update(seconds);
         }
         public void Tick(long now){
+            Refresh(now);
+            if(Covered(last?.Kind))layer.Visible=false;
+        }
+        void Refresh(long now){
             var p=player!;
             localLayer.Visible=false;panel.Visible=false;
             int topK=Read<SpireAdvisor.Config>(loop,"_cfg").HighlightTopK;
@@ -381,7 +496,7 @@ internal static partial class Bridge
                 Clear();
                 foreach(var cached in seats.Values){
                     cached.reply=null;cached.invalidated=true;cached.flags=0;
-                    cached.previous=-1;cached.combat=null;
+                    cached.previous=-1;cached.submitted=null;cached.purchase=null;
                 }
                 Status(Bridge.Localize("等待推理服务", "Waiting for server"));
             }
@@ -451,9 +566,11 @@ internal static partial class Bridge
 #if WORKSHOP
                 if(!worker.Ready(now)){next=now+16;return;}
 #endif
-                int prev=dec.Kind==DecisionKind.Combat && ReferenceEquals(seat.room,run.CurrentRoom)?seat.previous:-1;
+                int prev=ReferenceEquals(seat.room,run.CurrentRoom) &&
+                    (seat.purchase==null || (seat.purchase.IsCompletedSuccessfully && seat.purchase.Result))?seat.previous:-1;
+                seat.purchase=null;
                 submittedPrevious=prev;
-                seat.previous=-1;seat.combat=dec.Kind==DecisionKind.Combat?dec:null;
+                seat.previous=-1;seat.submitted=dec;
                 seat.pendingHash=current;seat.reply=null;seat.invalidated=false;seat.room=run.CurrentRoom;
                 requested=p;last=dec;
 #if WORKSHOP

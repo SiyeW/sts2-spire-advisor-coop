@@ -20,6 +20,8 @@ internal static partial class Bridge
     {
         public CardModel? Card;
         public Control? Anchor;
+        public NHoverTipSet? Tooltip;
+        public IReadOnlyList<IHoverTip>? Tips;
         public bool Dirty;
         public void Clear()
         {
@@ -102,13 +104,16 @@ internal static partial class Bridge
             state.Clear();
             return;
         }
-        if(card==state.Card && !state.Dirty && (state.Anchor==null || state.Anchor==anchor))return;
-        state.Clear();
-        state.Dirty=false;
-        state.Card=card;
-        var tips=Predict(card);
-        if(tips.Count==0)return;
-        state.Anchor=anchor;
-        NHoverTipSet.CreateAndShow(anchor,tips,HoverTip.GetHoverTipAlignment(anchor));
+        if(card!=state.Card || state.Dirty || state.Anchor!=anchor)
+        {
+            state.Clear();
+            state.Dirty=false;
+            state.Card=card;
+            state.Anchor=anchor;
+            state.Tips=Predict(card);
+        }
+        if(state.Tips is not { Count: > 0 })return;
+        if(GodotObject.IsInstanceValid(state.Tooltip) && !state.Tooltip!.IsQueuedForDeletion() && state.Tooltip.IsInsideTree())return;
+        state.Tooltip=NHoverTipSet.CreateAndShow(anchor,state.Tips,HoverTip.GetHoverTipAlignment(anchor));
     }
 }
